@@ -12,11 +12,6 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ${{ github.repository_owner }}/uksa-software-data-ai-training
-  GITOPS_REPO: icg-innovation/space-k8s-gitops
-  GITOPS_OWNER: icg-innovation
-  GITOPS_REPOSITORY: space-k8s-gitops
-  GITOPS_BRANCH: main
-  GITOPS_FILE: apps/base/uksa-training-jupyterbook/deployment.yaml
 
 jobs:
   build:
@@ -103,7 +98,7 @@ jobs:
 
       - name: Smoke check container
         run: |
-          IMAGE="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest"
+          IMAGE="${{ steps.image-ref.outputs.image_ref }}"
           CONTAINER="uksa-docs-smoke-$$"
           docker run -d --name "$CONTAINER" -p 8080:8080 "$IMAGE"
           trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true' EXIT
@@ -128,104 +123,3 @@ jobs:
             docker logs "$CONTAINER"
             exit 1
           fi
-
-  open-gitops-pr:
-    name: Open GitOps PR
-    runs-on: ubuntu-latest
-    needs: container
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    timeout-minutes: 10
-    permissions:
-      contents: read
-
-    steps:
-      - name: Check required GitHub App configuration
-        env:
-          SPACE_GITOPS_APP_CLIENT_ID: ${{ vars.SPACE_GITOPS_APP_CLIENT_ID }}
-          SPACE_GITOPS_APP_PRIVATE_KEY: ${{ secrets.SPACE_GITOPS_APP_PRIVATE_KEY }}
-        run: |
-          test -n "$SPACE_GITOPS_APP_CLIENT_ID" || {
-            echo "::error::Missing required Actions variable SPACE_GITOPS_APP_CLIENT_ID"
-            exit 1
-          }
-
-          test -n "$SPACE_GITOPS_APP_PRIVATE_KEY" || {
-            echo "::error::Missing required Actions secret SPACE_GITOPS_APP_PRIVATE_KEY"
-            exit 1
-          }
-
-      - name: Create GitOps GitHub App token
-        id: gitops-app-token
-        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
-        with:
-          client-id: ${{ vars.SPACE_GITOPS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.SPACE_GITOPS_APP_PRIVATE_KEY }}
-          owner: ${{ env.GITOPS_OWNER }}
-          repositories: ${{ env.GITOPS_REPOSITORY }}
-          permission-contents: write
-          permission-pull-requests: write
-
-      - name: Check out GitOps repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ${{ env.GITOPS_REPO }}
-          ref: ${{ env.GITOPS_BRANCH }}
-          token: ${{ steps.gitops-app-token.outputs.token }}
-          path: gitops
-          persist-credentials: false
-
-      - name: Update pinned image digest
-        working-directory: gitops
-        env:
-          IMAGE_REF: ${{ needs.container.outputs.image_ref }}
-          GITOPS_FILE: ${{ env.GITOPS_FILE }}
-        run: |
-          set -euo pipefail
-
-          python - <<'PY'
-          import os
-          import re
-          from pathlib import Path
-
-          image_ref = os.environ["IMAGE_REF"]
-          path = Path(os.environ["GITOPS_FILE"])
-          text = path.read_text()
-          pattern = re.compile(
-              r"^(\s*image:\s*)ghcr\.io/(?:xangma|icg-innovation)/"
-              r"uksa-software-data-ai-training"
-              r"(?::[A-Za-z0-9_.-]+|@sha256:[A-Fa-f0-9]{64})(\s*)$",
-              re.MULTILINE,
-          )
-          updated, count = pattern.subn(rf"\g<1>{image_ref}\2", text)
-          if count != 1:
-              raise SystemExit(f"Expected to update 1 image line in {path}, updated {count}")
-          path.write_text(updated)
-          PY
-
-          grep -q "$IMAGE_REF" "$GITOPS_FILE"
-          grep -n "image:" "$GITOPS_FILE"
-          git diff -- "$GITOPS_FILE"
-
-      - name: Create or update GitOps pull request
-        uses: peter-evans/create-pull-request@5f6978faf089d4d20b00c7766989d076bb2fc7f1 # v8.1.1
-        with:
-          token: ${{ steps.gitops-app-token.outputs.token }}
-          path: gitops
-          base: ${{ env.GITOPS_BRANCH }}
-          branch: automation/uksa-training-jupyterbook-image
-          delete-branch: true
-          commit-message: "Update UKSA training JupyterBook image to ${{ needs.container.outputs.image_ref }}"
-          title: "Update UKSA training JupyterBook image to ${{ github.sha }}"
-          body: |
-            Automated image promotion from `${{ github.repository }}`.
-
-            Image:
-            `${{ needs.container.outputs.image_ref }}`
-
-            Source commit:
-            `${{ github.sha }}`
-
-            Workflow run:
-            `${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`
-          add-paths: |
-            ${{ env.GITOPS_FILE }}
